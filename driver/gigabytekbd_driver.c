@@ -11,6 +11,8 @@
 #include <linux/backlight.h>
 #include <linux/device.h>
 #include <linux/input.h>
+#include <linux/acpi.h>
+#include <linux/i2c.h>
 #include "gigabytekbd_driver.h"
 #include <linux/version.h>
 #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
@@ -34,6 +36,8 @@ MODULE_LICENSE("GPL v2");
 #define make_u32(a, b, c, d) ((a) << 24 | (b) << 16 | (c) << 8 | (d))
 
 struct backlight_device *gigabyte_kbd_backlight_device;
+struct device_driver *gigabyte_kbd_touchpad_driver;
+struct device *gigabyte_kbd_touchpad_device;
 struct input_dev *gigabyte_kbd_input_device;
 static struct backlight_device *gigabyte_kbd_find_backlight(void);
 
@@ -60,9 +64,30 @@ static void gigabyte_kbd_backlight_toggle(struct work_struct *work)
 		backlight_disable(gigabyte_kbd_backlight_device);
 }
 
+static void gigabyte_kbd_touchpad_toggle_driver(struct work_struct *work)
+{
+	int err;
+
+	if (!gigabyte_kbd_touchpad_device)
+		return;
+
+	if (gigabyte_kbd_touchpad_device->driver) {
+		/* Toggle off by releasing the touchpad's driver. */
+		gigabyte_kbd_touchpad_driver = gigabyte_kbd_touchpad_device->driver;
+		device_release_driver(gigabyte_kbd_touchpad_device);
+	} else if (gigabyte_kbd_touchpad_driver) {
+		/* Toggle on by attaching its original driver again. */
+		err = device_driver_attach(gigabyte_kbd_touchpad_driver,
+					   gigabyte_kbd_touchpad_device);
+		(void)err;
+	}
+}
+
 /* Device operations must run outside the HID event handler context. */
 static DECLARE_WORK(gigabyte_kbd_backlight_toggle_work,
 		    gigabyte_kbd_backlight_toggle);
+static DECLARE_WORK(gigabyte_kbd_touchpad_toggle_driver_work,
+		    gigabyte_kbd_touchpad_toggle_driver);
 
 static void gigabyte_kbd_emit_key(unsigned int key)
 {
@@ -86,6 +111,10 @@ static int gigabyte_kbd_raw_event(struct hid_device *hdev,
 	hidraw = make_u32(rd[0], rd[1], rd[2], rd[3]);
 
 	switch (hidraw) {
+	case HIDRAW_FN_F2:
+		gigabyte_kbd_emit_key(KEY_WLAN);
+		return 1;
+
 	case HIDRAW_FN_F3:
 		rd[0] = 0x03;
 		rd[1] = 0x70;
@@ -124,9 +153,9 @@ static int gigabyte_kbd_raw_event(struct hid_device *hdev,
 		return 0;
 
 	case HIDRAW_FN_F10:
-		/* Let userspace handle the touchpad-toggle key; don't unbind ACPI. */
-		gigabyte_kbd_emit_key(KEY_TOUCHPAD_TOGGLE);
-		return 1;
+		if (gigabyte_kbd_touchpad_device)
+			schedule_work(&gigabyte_kbd_touchpad_toggle_driver_work);
+		return 0;
 
 	case HIDRAW_FN_F11:
 		gigabyte_kbd_emit_key(KEY_RFKILL);
@@ -135,6 +164,32 @@ static int gigabyte_kbd_raw_event(struct hid_device *hdev,
 	default:
 		return 0;
 	}
+}
+
+static int gigabyte_kbd_match_touchpad_device(struct device *dev,
+					      const void *data)
+{
+	struct acpi_device *acpi = ACPI_COMPANION(dev);
+	const char *hid;
+	const char *bid;
+	int instance_no;
+	int i;
+
+	if (!acpi)
+		return 0;
+
+	hid = acpi_device_hid(acpi);
+	bid = acpi_device_bid(acpi);
+	instance_no = acpi->pnp.instance_no;
+
+	for (i = 0; i < ARRAY_SIZE(gigabyte_kbd_touchpad_device_identifiers); i++) {
+		if (!strcmp(gigabyte_kbd_touchpad_device_identifiers[i].hid, hid) &&
+		    !strcmp(gigabyte_kbd_touchpad_device_identifiers[i].bid, bid) &&
+		    gigabyte_kbd_touchpad_device_identifiers[i].instance_no == instance_no)
+			return 1;
+	}
+
+	return 0;
 }
 
 static int gigabyte_kbd_probe(struct hid_device *hdev,
@@ -152,14 +207,23 @@ static int gigabyte_kbd_probe(struct hid_device *hdev,
 	if (!gigabyte_kbd_backlight_device)
 		gigabyte_kbd_backlight_device = gigabyte_kbd_find_backlight();
 
+	if (!gigabyte_kbd_touchpad_device) {
+		gigabyte_kbd_touchpad_device = bus_find_device(&i2c_bus_type, NULL,
+							      NULL,
+							      gigabyte_kbd_match_touchpad_device);
+		if (gigabyte_kbd_touchpad_device)
+			gigabyte_kbd_touchpad_driver =
+				gigabyte_kbd_touchpad_device->driver;
+	}
+
 	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
 	if (ret)
 		return ret;
 
 	/* Advertise the standard keys emitted by this driver's Fn mappings. */
 	list_for_each_entry(hidinput, &hdev->inputs, list) {
+		input_set_capability(hidinput->input, EV_KEY, KEY_WLAN);
 		input_set_capability(hidinput->input, EV_KEY, KEY_SWITCHVIDEOMODE);
-		input_set_capability(hidinput->input, EV_KEY, KEY_TOUCHPAD_TOGGLE);
 		input_set_capability(hidinput->input, EV_KEY, KEY_RFKILL);
 		if (!gigabyte_kbd_input_device)
 			gigabyte_kbd_input_device = hidinput->input;
@@ -226,10 +290,17 @@ static void __exit gigabyte_kbd_exit(void)
 {
 	hid_unregister_driver(&gigabyte_kbd_driver);
 	cancel_work_sync(&gigabyte_kbd_backlight_toggle_work);
+	cancel_work_sync(&gigabyte_kbd_touchpad_toggle_driver_work);
 
 	if (gigabyte_kbd_backlight_device) {
 		put_device(&gigabyte_kbd_backlight_device->dev);
 		gigabyte_kbd_backlight_device = NULL;
+	}
+
+	if (gigabyte_kbd_touchpad_device) {
+		put_device(gigabyte_kbd_touchpad_device);
+		gigabyte_kbd_touchpad_device = NULL;
+		gigabyte_kbd_touchpad_driver = NULL;
 	}
 }
 
